@@ -1,13 +1,17 @@
 {
   "name": "nightlight-launcher",
-  "version": "5.2.9",
+  "version": "5.3.1",
   "description": "Nightlight Launcher – Play for free",
+  "homepage": "https://nl.onajlikezz.xyz",
   "main": "main.js",
   "scripts": {
-    "start": "set ELECTRON_RUN_AS_NODE=&& electron .",
-    "build": "electron-builder"
+    "start": "electron .",
+    "build": "electron-builder",
+    "build:win": "electron-builder --win",
+    "build:mac": "electron-builder --mac",
+    "build:linux": "electron-builder --linux"
   },
-  "author": "OnajLikezz",
+  "author": "OnajLikezz <support@onajlikezz.xyz>",
   "license": "MIT",
   "build": {
     "appId": "com.nightlight.launcher",
@@ -16,22 +20,34 @@
       "output": "dist"
     },
     "win": {
+      "target": ["nsis"],
       "icon": "assets/icon.png"
     },
     "mac": {
-      "icon": "assets/icon.png"
+      "target": [
+        {
+          "target": "dmg",
+          "arch": ["arm64", "x64"]
+        }
+      ],
+      "category": "public.app-category.utilities",
+      "icon": "assets/icon.png",
+      "identity": null
     },
     "linux": {
+      "target": ["AppImage", "deb"],
+      "category": "Utility",
       "icon": "assets/icon.png"
     }
   },
   "dependencies": {
-    "adm-zip": "^0.6.0",
     "fs-extra": "^11.4.0",
-    "node-fetch": "^3.3.2",
     "node-stream-zip": "^1.16.0",
     "steam-user": "^4.28.1",
-    "systeminformation": "^5.22.0",
     "temp": "^0.9.4"
+  },
+  "devDependencies": {
+    "electron": "^44.2.0",
+    "electron-builder": "^24.0.0"
   }
 }

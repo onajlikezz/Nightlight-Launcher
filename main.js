@@ -2,16 +2,24 @@
 
 const { app, BrowserWindow, ipcMain, shell, session, dialog } = require('electron');
 const path = require('path');
+const os = require('os');
 const fs = require('fs');
 const { execFile, spawn } = require('child_process');
 
-const APP_URL = 'https://nl.onajlikezz.xyz/app/v529/index.php';
+const { computeHardwareHash, getHardwareProfile, regenerateNlId, setNlId } = require('./hardware-id.js');
+const { saveToken, loadToken, clearToken } = require('./auth-token.js');
+
+const APP_URL = 'https://nl.onajlikezz.xyz/app/v531/index.php';
 const APP_ORIGIN = getAppOrigin(APP_URL);
 const OFFLINE_FILE = path.join(__dirname, 'offline.html');
 let mainWindow = null;
 let keyWindow = null;
 let steamPathPromise = null;
 let loadingOfflinePage = false;
+
+const IS_WIN = process.platform === 'win32';
+const IS_MAC = process.platform === 'darwin';
+const IS_LINUX = process.platform === 'linux';
 
 function getAppOrigin(value) {
   let parsed;
@@ -40,10 +48,34 @@ function isLocalOrigin(origin) {
 // ---------- Paths ----------
 const LOCATIONS_FILE  = () => path.join(app.getPath('userData'), 'game_locations.json');
 const STEAM_PATH_FILE = () => path.join(app.getPath('userData'), 'steam_path.txt');
+const SETTINGS_FILE   = () => path.join(app.getPath('userData'), 'settings.json');
+const LUA_MARKERS_DIR = path.join(app.getPath('userData'), 'lua_markers');
+function getLuaMarkerPath(appId) {
+  return path.join(LUA_MARKERS_DIR, `${appId}.json`);
+}
+
+function loadSettings() {
+  try {
+    const file = SETTINGS_FILE();
+    if (!fs.existsSync(file)) return {};
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveSettings(data) {
+  try {
+    fs.mkdirSync(path.dirname(SETTINGS_FILE()), { recursive: true });
+    fs.writeFileSync(SETTINGS_FILE(), JSON.stringify(data, null, 2), 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 // ---------- Windows exclusion marker ----------
-// Marker file name written into the game folder when an exclusion is added.
-// If it exists, the UI shows "Remove from exclusions".
 const EXCLUSION_MARKER = 'nl.winexc';
 
 function hasExclusionMarker(folderPath) {
@@ -57,9 +89,8 @@ function hasExclusionMarker(folderPath) {
 
 function writeExclusionMarker(folderPath) {
   try {
-    const markerPath = path.join(folderPath, EXCLUSION_MARKER);
     fs.writeFileSync(
-      markerPath,
+      path.join(folderPath, EXCLUSION_MARKER),
       'Nightlight Defender exclusion marker\n' + new Date().toISOString() + '\n',
       'utf8'
     );
@@ -80,41 +111,16 @@ function removeExclusionMarker(folderPath) {
 }
 
 // ---------- Elevated PowerShell (UAC prompt) ----------
-/**
- * Runs an inner PowerShell script in an elevated child process.
- * Windows shows the standard UAC "Do you want to allow...?" prompt.
- *
- * Resolves with:
- *   { ok: true }
- *   { ok: false, error: 'uac_denied' }               → user clicked "No"
- *   { ok: false, error: 'unsupported' }              → non-Windows
- *   { ok: false, error: 'temp_write_failed', message }
- *   { ok: false, error: 'failed', message }          → inner script errored
- */
 function runElevatedPowerShell(innerScript, timeoutMs = 120000) {
   return new Promise((resolve) => {
-    if (process.platform !== 'win32') {
-      return resolve({ ok: false, error: 'unsupported' });
-    }
+    if (!IS_WIN) return resolve({ ok: false, error: 'unsupported' });
 
-    // Write the inner script to a temp file so we don't have to escape
-    // nested quotes into a single -Command string.
-    const tmpDir = app.getPath('temp');
     const tmpFile = path.join(
-      tmpDir,
+      app.getPath('temp'),
       `nl-elev-${Date.now()}-${Math.random().toString(36).slice(2)}.ps1`
     );
 
-    const wrapped = `
-$ErrorActionPreference = 'Stop'
-try {
-  ${innerScript}
-  exit 0
-} catch {
-  [Console]::Error.WriteLine($_.Exception.Message)
-  exit 1
-}
-`;
+    const wrapped = `\n$ErrorActionPreference = 'Stop'\ntry {\n  ${innerScript}\n  exit 0\n} catch {\n  [Console]::Error.WriteLine($_.Exception.Message)\n  exit 1\n}\n`;
 
     try {
       fs.writeFileSync(tmpFile, wrapped, 'utf8');
@@ -122,10 +128,6 @@ try {
       return resolve({ ok: false, error: 'temp_write_failed', message: e.message });
     }
 
-    // Outer script: launch the inner script elevated via Start-Process -Verb RunAs.
-    // -Wait + -PassThru lets us read the child's exit code.
-    // If the user clicks "No" on the UAC prompt, Start-Process throws with
-    // HResult 0x800704C7 (ERROR_CANCELLED = 1223). We surface that as exit 1223.
     const outerScript = `
 try {
   $proc = Start-Process -FilePath 'powershell.exe' ` +
@@ -149,23 +151,14 @@ try {
         if (error) {
           const code = typeof error.code === 'number' ? error.code : 0;
           const combined = (String(stderr || '') + ' ' + String(error.message || '')).trim();
-
           if (
             code === 1223 ||
             /\b1223\b/.test(combined) ||
             /canceled by the user/i.test(combined) ||
             /operation was canceled/i.test(combined)
-          ) {
-            return resolve({ ok: false, error: 'uac_denied' });
-          }
-
-          return resolve({
-            ok: false,
-            error: 'failed',
-            message: combined.slice(0, 500) || 'Unknown PowerShell error',
-          });
+          ) return resolve({ ok: false, error: 'uac_denied' });
+          return resolve({ ok: false, error: 'failed', message: combined.slice(0, 500) || 'Unknown PowerShell error' });
         }
-
         resolve({ ok: true });
       }
     );
@@ -173,31 +166,56 @@ try {
 }
 
 // ---------- Steam helpers ----------
+function steamBinaryName() {
+  if (IS_WIN) return 'steam.exe';
+  if (IS_MAC) return 'steam_osx';
+  return 'steam';
+}
+
+function steamPathCandidates() {
+  const home = os.homedir();
+  if (IS_WIN) return ['C:\\Program Files (x86)\\Steam', 'C:\\Program Files\\Steam'];
+  if (IS_MAC) return [
+    path.join(home, 'Library', 'Application Support', 'Steam'),
+    '/Applications/Steam.app/Contents/MacOS',
+  ];
+  return [
+    path.join(home, '.steam', 'steam'),
+    path.join(home, '.steam', 'root'),
+    path.join(home, '.local', 'share', 'Steam'),
+    path.join(home, '.var', 'app', 'com.valvesoftware.Steam', '.local', 'share', 'Steam'),
+    path.join(home, '.flatpak', 'com.valvesoftware.Steam', '.var', 'app', 'com.valvesoftware.Steam', '.local', 'share', 'Steam'),
+    '/usr/share/steam',
+    '/usr/local/share/steam',
+    '/snap/steam/common/.local/share/Steam',
+  ];
+}
+
 async function findSteamPath() {
   try {
     if (fs.existsSync(STEAM_PATH_FILE())) {
       const saved = fs.readFileSync(STEAM_PATH_FILE(), 'utf8').trim();
       if (saved && fs.existsSync(saved)) return saved;
     }
-  } catch (e) {}
+  } catch {}
 
   if (steamPathPromise) return steamPathPromise;
   steamPathPromise = (async () => {
-    if (process.platform !== 'win32') return null;
-    const registryPaths = await Promise.all([
-      queryRegistry('HKCU\\Software\\Valve\\Steam', 'SteamPath'),
-      queryRegistry('HKLM\\SOFTWARE\\WOW6432Node\\Valve\\Steam', 'InstallPath'),
-      queryRegistry('HKLM\\SOFTWARE\\Valve\\Steam', 'InstallPath'),
-    ]);
-    const candidates = [...new Set([
-      ...registryPaths,
-      'C:\\Program Files (x86)\\Steam',
-      'C:\\Program Files\\Steam',
-    ].filter(Boolean))];
-    for (const candidate of candidates) {
+    const candidates = [...steamPathCandidates()];
+    if (IS_WIN) {
+      const registryPaths = await Promise.all([
+        queryRegistry('HKCU\\Software\\Valve\\Steam', 'SteamPath'),
+        queryRegistry('HKLM\\SOFTWARE\\WOW6432Node\\Valve\\Steam', 'InstallPath'),
+        queryRegistry('HKLM\\SOFTWARE\\Valve\\Steam', 'InstallPath'),
+      ]);
+      candidates.unshift(...registryPaths.filter(Boolean));
+    }
+    const binary = steamBinaryName();
+    for (const candidate of [...new Set(candidates)]) {
       try {
-        if (fs.existsSync(path.join(candidate, 'steam.exe'))) return candidate;
-      } catch { }
+        if (fs.existsSync(path.join(candidate, binary))) return candidate;
+        if (fs.existsSync(path.join(candidate, 'steamapps'))) return candidate;
+      } catch {}
     }
     return null;
   })();
@@ -208,35 +226,27 @@ function isAllowedAppUrl(value) {
   try {
     const parsed = new URL(value);
     return parsed.origin === APP_ORIGIN && ['https:', 'http:'].includes(parsed.protocol);
-  } catch {
-    return false;
-  }
+  } catch { return false; }
 }
 
 function isAllowedExternalUrl(value) {
-  try {
-    return ['https:', 'http:'].includes(new URL(value).protocol);
-  } catch {
-    return false;
-  }
+  try { return ['https:', 'http:'].includes(new URL(value).protocol); }
+  catch { return false; }
 }
 
 function isAllowedDiscordOauthUrl(value) {
   try {
     const parsed = new URL(value);
     return parsed.protocol === 'https:' && parsed.hostname === 'discord.com';
-  } catch {
-    return false;
-  }
+  } catch { return false; }
 }
 
 function isOfflineFileUrl(value) {
   try {
     const parsed = new URL(value);
-    return parsed.protocol === 'file:' && path.resolve(decodeURIComponent(parsed.pathname.replace(/^\/(?:([a-zA-Z]:))/i, '$1'))) === path.resolve(OFFLINE_FILE);
-  } catch {
-    return false;
-  }
+    const normalized = path.resolve(decodeURIComponent(parsed.pathname.replace(/^\/(?:([a-zA-Z]:))/i, '$1')));
+    return parsed.protocol === 'file:' && normalized === path.resolve(OFFLINE_FILE);
+  } catch { return false; }
 }
 
 function senderIsMain(event) {
@@ -245,9 +255,7 @@ function senderIsMain(event) {
 }
 
 function showMainWindow() {
-  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
-    mainWindow.show();
-  }
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) mainWindow.show();
 }
 
 function loadOfflinePage(errorCode, description) {
@@ -259,10 +267,7 @@ function loadOfflinePage(errorCode, description) {
     : Promise.reject(new Error(`Missing offline page: ${OFFLINE_FILE}`));
   loadPromise
     .catch((error) => console.error('Nightlight offline page failed to load:', error.message))
-    .finally(() => {
-      loadingOfflinePage = false;
-      showMainWindow();
-    });
+    .finally(() => { loadingOfflinePage = false; showMainWindow(); });
 }
 
 function retryConnection() {
@@ -272,38 +277,20 @@ function retryConnection() {
   return true;
 }
 
-function getMachineGuid() {
-  return new Promise((resolve) => {
-    if (process.platform !== 'win32') return resolve('');
-    execFile('reg', ['query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid'], {
-      windowsHide: true,
-      timeout: 5000,
-    }, (error, stdout) => {
-      if (error) return resolve('');
-      const match = String(stdout).match(/MachineGuid\s+REG_SZ\s+(.+)/i);
-      resolve(match ? match[1].trim() : '');
-    });
-  });
-}
+// ---------- DEPRECATED: legacy machine GUID lookup ----------
+// No longer used by the auth flow. Kept for back-compat with any renderer
+// code that still calls `nightlight:machine-guid`. New code uses computeHardwareHash().
+
 
 function createWindow() {
   mainWindow = new BrowserWindow({
-    width: 1280,
-    height: 820,
-    minWidth: 980,
-    minHeight: 640,
-    frame: false,
-    show: false,
-    backgroundColor: '#08060b',
+    width: 1280, height: 820, minWidth: 980, minHeight: 640,
+    frame: false, show: false, backgroundColor: '#08060b',
     icon: path.join(__dirname, 'assets', 'icon.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      devTools: !app.isPackaged,
-      spellcheck: false,
-      webSecurity: true,
+      contextIsolation: true, nodeIntegration: false, sandbox: true,
+      devTools: !app.isPackaged, spellcheck: false, webSecurity: true,
     },
   });
 
@@ -314,19 +301,15 @@ function createWindow() {
   mainWindow.once('closed', () => {
     clearTimeout(showFallback);
     if (keyWindow && !keyWindow.isDestroyed()) {
-      try { keyWindow.close(); } catch (e) {}
+      try { keyWindow.close(); } catch {}
       keyWindow = null;
     }
     mainWindow = null;
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (isAllowedDiscordOauthUrl(url)) {
-      return { action: 'allow' };
-    }
-    if (isAllowedExternalUrl(url) && !isAllowedAppUrl(url)) {
-      shell.openExternal(url).catch(() => {});
-    }
+    if (isAllowedDiscordOauthUrl(url)) return { action: 'allow' };
+    if (isAllowedExternalUrl(url) && !isAllowedAppUrl(url)) shell.openExternal(url).catch(() => {});
     return { action: 'deny' };
   });
   mainWindow.webContents.on('will-navigate', (event, url) => {
@@ -339,44 +322,34 @@ function createWindow() {
     if (isAllowedAppUrl(validatedURL)) loadOfflinePage(errorCode, description);
   });
 
-  async function loadAppWithMachine() {
-    const machineGuid = await getMachineGuid();
+  async function loadAppWithAuth() {
+    const token = loadToken();
     const url = new URL(APP_URL);
-    if (machineGuid) url.searchParams.set('machine', machineGuid);
+    if (token) url.searchParams.set('auth_token', token);
     mainWindow.loadURL(url.toString()).catch((error) => {
       console.error('Nightlight initial load failed:', error);
       loadOfflinePage(0, error.message);
     });
   }
-  loadAppWithMachine();
+  loadAppWithAuth();
 
   return mainWindow;
 }
 
 function sendWindowState() {
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('nightlight:window-state', {
-      maximized: mainWindow.isMaximized(),
-    });
+    mainWindow.webContents.send('nightlight:window-state', { maximized: mainWindow.isMaximized() });
   }
 }
 
 function validText(value, max = 300) {
-  return (
-    typeof value === 'string' &&
-    value.length > 0 &&
-    value.length <= max &&
-    !value.includes(String.fromCharCode(0))
-  );
+  return typeof value === 'string' && value.length > 0 && value.length <= max && !value.includes(String.fromCharCode(0));
 }
 
 function queryRegistry(key, value) {
   return new Promise((resolve) => {
-    if (process.platform !== 'win32') return resolve(null);
-    execFile('reg', ['query', key, '/v', value], {
-      windowsHide: true,
-      timeout: 5000,
-    }, (error, stdout) => {
+    if (!IS_WIN) return resolve(null);
+    execFile('reg', ['query', key, '/v', value], { windowsHide: true, timeout: 5000 }, (error, stdout) => {
       if (error) return resolve(null);
       const match = String(stdout).match(new RegExp(`${value}\\s+REG_SZ\\s+(.+)`, 'i'));
       return resolve(match ? match[1].trim().replace(/\//g, '\\') : null);
@@ -385,13 +358,11 @@ function queryRegistry(key, value) {
 }
 
 function listDrives() {
-  if (process.platform !== 'win32') return ['/'];
+  if (!IS_WIN) return [];
   const drives = [];
   for (let code = 67; code <= 90; code += 1) {
     const drive = `${String.fromCharCode(code)}:\\`;
-    try {
-      if (fs.existsSync(drive)) drives.push(drive);
-    } catch { }
+    try { if (fs.existsSync(drive)) drives.push(drive); } catch {}
   }
   return drives;
 }
@@ -407,18 +378,14 @@ async function steamLibraries() {
         const content = fs.readFileSync(vdf, 'utf8');
         const regex = /"path"\s+"([^"]+)"/g;
         let match;
-        while ((match = regex.exec(content)) !== null) {
-          libraries.add(match[1].replace(/\\\\/g, '\\'));
-        }
+        while ((match = regex.exec(content)) !== null) libraries.add(match[1].replace(/\\\\/g, '\\'));
       }
-    } catch { }
+    } catch {}
   }
   for (const drive of listDrives()) {
     for (const root of ['SteamLibrary', 'Steam', 'Games\\SteamLibrary', 'Program Files (x86)\\Steam']) {
       const candidate = path.join(drive, root);
-      try {
-        if (fs.existsSync(path.join(candidate, 'steamapps'))) libraries.add(candidate);
-      } catch { }
+      try { if (fs.existsSync(path.join(candidate, 'steamapps'))) libraries.add(candidate); } catch {}
     }
   }
   return [...libraries];
@@ -426,17 +393,11 @@ async function steamLibraries() {
 
 async function detectGameInstall(appId, executable) {
   const id = String(appId || '').replace(/[^\d]/g, '').slice(0, 20);
-
-  // Preserve the full relative path, not just the basename
-  const raw = typeof executable === 'string'
-    ? executable.trim().replace(/[\\/]+/g, path.sep)
-    : '';
+  const raw = typeof executable === 'string' ? executable.trim().replace(/[\\/]+/g, path.sep) : '';
   const exe = raw ? path.basename(raw).slice(0, 120) : '';
   const relExe = raw.slice(0, 260);
-
   const libraries = await steamLibraries();
 
-  // --- 1. Steam manifest lookup ---
   for (const library of libraries) {
     try {
       const manifest = path.join(library, 'steamapps', `appmanifest_${id}.acf`);
@@ -444,25 +405,16 @@ async function detectGameInstall(appId, executable) {
       const content = fs.readFileSync(manifest, 'utf8');
       const match = content.match(/"installdir"\s+"([^"]+)"/i);
       if (!match) continue;
-
       const folder = path.join(library, 'steamapps', 'common', match[1].replace(/\\\\/g, '\\'));
       if (!fs.existsSync(folder)) continue;
-
-      // Prefer the full relative path if it exists
-      if (relExe && fs.existsSync(path.join(folder, relExe))) {
-        return { path: folder, method: 'manifest' };
-      }
-      if (exe && fs.existsSync(path.join(folder, exe))) {
-        return { path: folder, method: 'manifest' };
-      }
-      // Manifest says the game is here — trust it even if the exe check fails
+      if (relExe && fs.existsSync(path.join(folder, relExe))) return { path: folder, method: 'manifest' };
+      if (exe && fs.existsSync(path.join(folder, exe))) return { path: folder, method: 'manifest' };
       return { path: folder, method: 'manifest' };
-    } catch { }
+    } catch {}
   }
 
   if (!exe) return null;
 
-  // --- 2. Scan for the exe in common folders ---
   for (const library of libraries) {
     const common = path.join(library, 'steamapps', 'common');
     try {
@@ -470,15 +422,10 @@ async function detectGameInstall(appId, executable) {
       for (const entry of fs.readdirSync(common, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
         const folder = path.join(common, entry.name);
-
-        if (relExe && fs.existsSync(path.join(folder, relExe))) {
-          return { path: folder, method: 'scan' };
-        }
-        if (fs.existsSync(path.join(folder, exe))) {
-          return { path: folder, method: 'scan' };
-        }
+        if (relExe && fs.existsSync(path.join(folder, relExe))) return { path: folder, method: 'scan' };
+        if (fs.existsSync(path.join(folder, exe))) return { path: folder, method: 'scan' };
       }
-    } catch { }
+    } catch {}
   }
   return null;
 }
@@ -489,9 +436,7 @@ function loadLocations() {
     if (!fs.existsSync(file)) return {};
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    return {};
-  }
+  } catch { return {}; }
 }
 
 function saveLocation(appId, folder) {
@@ -501,16 +446,12 @@ function saveLocation(appId, folder) {
     fs.mkdirSync(path.dirname(LOCATIONS_FILE()), { recursive: true });
     fs.writeFileSync(LOCATIONS_FILE(), JSON.stringify(data, null, 2), 'utf8');
     return true;
-  } catch {
-    return false;
-  }
+  } catch { return false; }
 }
 
 function parseArguments(value) {
   if (typeof value !== 'string' || !value.trim()) return [];
-  if (value.length > 500 || value.includes(String.fromCharCode(0))) {
-    throw new Error('Launch arguments are invalid.');
-  }
+  if (value.length > 500 || value.includes(String.fromCharCode(0))) throw new Error('Launch arguments are invalid.');
   const args = [];
   let current = '';
   let quoted = false;
@@ -535,9 +476,7 @@ function parseArguments(value) {
   current += '\\'.repeat(backslashes);
   if (quoted) throw new Error('Launch arguments contain an unmatched quote.');
   if (current) args.push(current);
-  if (args.length > 32 || args.some((argument) => argument.length > 260)) {
-    throw new Error('Too many or overly long launch arguments.');
-  }
+  if (args.length > 32 || args.some((argument) => argument.length > 260)) throw new Error('Too many or overly long launch arguments.');
   return args;
 }
 
@@ -548,37 +487,21 @@ function resolveLaunchTarget(folder, executable, location) {
     ? location.trim().replace(/^[\\/]+/, '')
     : (typeof executable === 'string' ? executable.trim() : '');
   if (!validText(configured, 260)) return { error: 'No launch file is configured.' };
-  if (path.isAbsolute(configured) || /^[a-zA-Z]:/.test(configured) || configured.startsWith('\\\\')) {
-    return { error: 'The launch file must be relative to the game folder.' };
-  }
+  if (path.isAbsolute(configured) || /^[a-zA-Z]:/.test(configured) || configured.startsWith('\\\\')) return { error: 'The launch file must be relative to the game folder.' };
   const normalized = path.normalize(configured.replace(/[\\/]+/g, path.sep));
-  if (normalized === '..' || normalized.startsWith(`..${path.sep}`)) {
-    return { error: 'The launch file cannot leave the game folder.' };
-  }
+  if (normalized === '..' || normalized.startsWith(`..${path.sep}`)) return { error: 'The launch file cannot leave the game folder.' };
   const target = path.resolve(root, normalized);
   const relative = path.relative(root, target);
-  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
-    return { error: 'The launch file is outside the selected game folder.' };
-  }
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return { error: 'The launch file is outside the selected game folder.' };
   const extension = path.extname(target).toLowerCase();
-  if (!['.exe', '.bat', '.cmd'].includes(extension)) {
-    return { error: 'Only .exe, .bat, and .cmd launch files are supported.' };
-  }
+  const allowedExtensions = IS_WIN ? ['.exe', '.bat', '.cmd'] : ['.exe', '.sh'];
+  if (!allowedExtensions.includes(extension)) return { error: `Only ${allowedExtensions.join(', ')} launch files are supported on this platform.` };
   return { root, target, extension };
 }
 
 function startDetached(command, args, cwd) {
-  const child = spawn(command, args, {
-    cwd,
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: false,
-    shell: false,
-  });
-  child.on('error', (err) => {
-    console.error('spawn error:', err);
-    throw err;
-  });
+  const child = spawn(command, args, { cwd, detached: true, stdio: 'ignore', windowsHide: false, shell: false });
+  child.on('error', (err) => console.error('spawn error:', err));
   child.unref();
 }
 
@@ -586,15 +509,16 @@ async function launchGame(options) {
   const input = options && typeof options === 'object' ? options : {};
   const appId = String(input.appId || '').replace(/[^\d]/g, '').slice(0, 20);
   const resolved = resolveLaunchTarget(input.folder, input.executable, input.location);
-  let args = [];
+  const exeNeedsSteam = !IS_WIN && !resolved.error && resolved.extension === '.exe';
 
-  if (!resolved.error) {
-    if (!fs.existsSync(resolved.target)) {
-      return { ok: false, code: 'TARGET_NOT_FOUND', error: 'The configured launch file was not found.' };
-    }
+  if (!resolved.error && !exeNeedsSteam) {
+    if (!fs.existsSync(resolved.target)) return { ok: false, code: 'TARGET_NOT_FOUND', error: 'The configured launch file was not found.' };
     try {
-      args = parseArguments(input.arguments);
-      if (resolved.extension === '.exe') {
+      const args = parseArguments(input.arguments);
+      if (resolved.extension === '.sh' && !IS_WIN) {
+        try { fs.chmodSync(resolved.target, 0o755); } catch {}
+        startDetached(resolved.target, args, path.dirname(resolved.target));
+      } else if (resolved.extension === '.exe') {
         startDetached(resolved.target, args, path.dirname(resolved.target));
       } else {
         const commandProcessor = process.env.ComSpec || 'C:\\Windows\\System32\\cmd.exe';
@@ -606,7 +530,8 @@ async function launchGame(options) {
     }
   }
 
-  if (appId && (!validText(input.folder, 500) || (!input.location && !input.executable))) {
+  const noTargetConfigured = !validText(input.folder, 500) || (!input.location && !input.executable);
+  if (appId && (noTargetConfigured || exeNeedsSteam)) {
     try {
       await shell.openExternal(`steam://rungameid/${appId}`);
       return { ok: true, method: 'steam' };
@@ -614,8 +539,7 @@ async function launchGame(options) {
       return { ok: false, code: 'STEAM_FAILED', error: error.message };
     }
   }
-
-  return { ok: false, code: 'INVALID_TARGET', error: resolved.error };
+  return { ok: false, code: 'INVALID_TARGET', error: resolved.error || 'No launch file configured.' };
 }
 
 app.setAsDefaultProtocolClient('nightlight');
@@ -631,7 +555,7 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.whenReady().then(() => {
-    session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
+    session.defaultSession.setPermissionRequestHandler((_wc, _p, cb) => cb(false));
     session.defaultSession.setPermissionCheckHandler(() => false);
     const window = createWindow();
     window.on('maximize', sendWindowState);
@@ -649,8 +573,7 @@ if (!app.requestSingleInstanceLock()) {
 // ---------- IPC: Steam / window / app ----------
 ipcMain.handle('nightlight:steam-path-get', async (event) => {
   if (!senderIsMain(event)) return '';
-  const resolved = await findSteamPath();
-  return resolved || '';
+  return (await findSteamPath()) || '';
 });
 
 ipcMain.handle('nightlight:steam-path-set', async (event, newPath) => {
@@ -660,9 +583,7 @@ ipcMain.handle('nightlight:steam-path-set', async (event, newPath) => {
     fs.writeFileSync(STEAM_PATH_FILE(), String(newPath).trim(), 'utf8');
     steamPathPromise = null;
     return true;
-  } catch (e) {
-    return false;
-  }
+  } catch { return false; }
 });
 
 ipcMain.handle('nightlight:window', (event, action) => {
@@ -691,21 +612,22 @@ ipcMain.handle('nightlight:retry-connection', (event) => senderIsMain(event) && 
 
 ipcMain.handle('nightlight:steam-open', async (event) => {
   if (!senderIsMain(event)) return false;
-  const steamPath = await findSteamPath();
   try {
-    if (steamPath && fs.existsSync(path.join(steamPath, 'steam.exe'))) {
-      startDetached(path.join(steamPath, 'steam.exe'), [], steamPath);
-    } else {
-      await shell.openExternal('steam://open/main');
+    if (IS_WIN) {
+      const steamPath = await findSteamPath();
+      const steamExe = steamPath && path.join(steamPath, 'steam.exe');
+      if (steamExe && fs.existsSync(steamExe)) {
+        startDetached(steamExe, [], steamPath);
+        return true;
+      }
     }
+    await shell.openExternal('steam://open/main');
     return true;
-  } catch {
-    return false;
-  }
+  } catch { return false; }
 });
 
 ipcMain.handle('nightlight:windows-security-exclusions', async (event) => {
-  if (!senderIsMain(event) || process.platform !== 'win32') return false;
+  if (!senderIsMain(event) || !IS_WIN) return false;
   try {
     await shell.openExternal('windowsdefender://threatsettings');
     return true;
@@ -713,21 +635,52 @@ ipcMain.handle('nightlight:windows-security-exclusions', async (event) => {
     try {
       startDetached('explorer.exe', ['windowsdefender://threatsettings'], process.env.SystemRoot || 'C:\\Windows');
       return true;
-    } catch {
-      return false;
-    }
+    } catch { return false; }
   }
 });
 
 ipcMain.handle('nightlight:machine-guid', async (event) => {
   if (!senderIsMain(event)) return '';
-  return getMachineGuid();
+  const profile = await getHardwareProfile(app, false);
+  return profile.nl_id;
 });
 
-ipcMain.handle('nightlight:steam-info', async (event) => senderIsMain(event) ? ({
-  steamPath: await findSteamPath(),
-  libraries: await steamLibraries(),
-}) : null);
+ipcMain.handle('nightlight:hardware-hash', async (event, forceRefresh) => {
+  if (!senderIsMain(event)) return '';
+  return computeHardwareHash(app, Boolean(forceRefresh));
+});
+
+ipcMain.handle('nightlight:hardware-info', async (event, forceRefresh) => {
+  if (!senderIsMain(event)) return null;
+  return getHardwareProfile(app, Boolean(forceRefresh));
+});
+
+ipcMain.handle('nightlight:regenerate-nl-id', async (event) => {
+  if (!senderIsMain(event)) return null;
+  clearToken();
+  return regenerateNlId(app);
+});
+
+ipcMain.handle('nightlight:set-nl-id', async (event, newNlId) => {
+  if (!senderIsMain(event)) return null;
+  return setNlId(app, newNlId);
+});
+
+ipcMain.handle('nightlight:set-auth-token', (event, token) => {
+  if (!senderIsMain(event)) return false;
+  return saveToken(token);
+});
+
+ipcMain.handle('nightlight:get-auth-token', (event) => {
+  if (!senderIsMain(event)) return '';
+  return loadToken();
+});
+
+ipcMain.handle('nightlight:clear-auth-token', (event) => {
+  if (!senderIsMain(event)) return false;
+  clearToken();
+  return true;
+});
 
 ipcMain.handle('nightlight:detect-game', async (event, appId, executable) => {
   if (!senderIsMain(event)) return null;
@@ -744,40 +697,22 @@ ipcMain.handle('nightlight:select-folder', async (event) => {
 });
 
 ipcMain.handle('nightlight:validate-folder', (event, folder, executable) => {
-  if (!senderIsMain(event) || !validText(folder, 500)) {
-    return { ok: false, exists: false, reason: 'invalid_input' };
-  }
+  if (!senderIsMain(event) || !validText(folder, 500)) return { ok: false, exists: false, reason: 'invalid_input' };
+  if (!fs.existsSync(folder)) return { ok: false, exists: false, reason: 'folder_missing' };
 
-  if (!fs.existsSync(folder)) {
-    return { ok: false, exists: false, reason: 'folder_missing' };
-  }
-
-  const raw = typeof executable === 'string'
-    ? executable.trim().replace(/[\\/]+/g, path.sep)
-    : '';
-  if (!raw) {
-    return { ok: true, exists: true, executable: '', reason: 'no_exe_configured' };
-  }
+  const raw = typeof executable === 'string' ? executable.trim().replace(/[\\/]+/g, path.sep) : '';
+  if (!raw) return { ok: true, exists: true, executable: '', reason: 'no_exe_configured' };
 
   const baseName = path.basename(raw);
   const fullPath = path.join(folder, raw);
   const basePath = path.join(folder, baseName);
 
-  // 1. Exact relative path match (e.g. "Binaries/Win64/Game.exe")
-  if (fs.existsSync(fullPath)) {
-    return { ok: true, exists: true, found: fullPath, reason: 'full_match' };
-  }
+  if (fs.existsSync(fullPath)) return { ok: true, exists: true, found: fullPath, reason: 'full_match' };
+  if (baseName && fs.existsSync(basePath)) return { ok: true, exists: true, found: basePath, reason: 'basename_match' };
 
-  // 2. Just the basename in the root folder
-  if (baseName && fs.existsSync(basePath)) {
-    return { ok: true, exists: true, found: basePath, reason: 'basename_match' };
-  }
-
-  // 3. Recursive search up to 4 levels deep (case-insensitive on Windows)
   const needle = baseName.toLowerCase();
   const searched = [];
   let found = null;
-
   const search = (dir, depth) => {
     if (found || depth > 4) return;
     searched.push(dir);
@@ -786,20 +721,13 @@ ipcMain.handle('nightlight:validate-folder', (event, folder, executable) => {
     for (const entry of entries) {
       if (found) return;
       const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        search(full, depth + 1);
-      } else if (entry.name.toLowerCase() === needle) {
-        found = full;
-        return;
-      }
+      if (entry.isDirectory()) search(full, depth + 1);
+      else if (entry.name.toLowerCase() === needle) { found = full; return; }
     }
   };
   search(folder, 0);
 
-  if (found) {
-    return { ok: true, exists: true, found, reason: 'recursive_match' };
-  }
-
+  if (found) return { ok: true, exists: true, found, reason: 'recursive_match' };
   console.warn(`[validate-folder] "${needle}" not found under "${folder}". Searched:`, searched.slice(0, 20));
   return { ok: false, exists: true, reason: 'not_found', needle, searchedCount: searched.length };
 });
@@ -814,76 +742,56 @@ ipcMain.handle('nightlight:launch-game', (event, options) => {
   return launchGame(options);
 });
 
-// ============================================================
-// WINDOWS DEFENDER EXCLUSIONS — UAC flow + nl.winexc marker
-// ============================================================
-
+// ---------- Windows Defender exclusions ----------
 ipcMain.handle('open-folder', async (event, folderPath) => {
   if (!senderIsMain(event)) return false;
   if (typeof folderPath !== 'string' || !folderPath) return false;
-  try {
-    const err = await shell.openPath(folderPath);
-    return !err; // shell.openPath returns '' on success, error string on failure
-  } catch {
-    return false;
-  }
+  try { return !(await shell.openPath(folderPath)); } catch { return false; }
 });
 
 ipcMain.handle('nightlight:get-windows-exclusion-status', (event, folderPath) => {
   if (!senderIsMain(event)) return { exists: false, isAdmin: false };
-  if (process.platform !== 'win32') return { exists: false, isAdmin: false };
+  if (!IS_WIN) return { exists: false, isAdmin: false };
   if (!validText(folderPath, 500)) return { exists: false, isAdmin: false };
-
-  const exists = hasExclusionMarker(folderPath);
-  return { exists, isAdmin: true };
+  return { exists: hasExclusionMarker(folderPath), isAdmin: true };
 });
 
 ipcMain.handle('nightlight:add-windows-exclusion', async (event, folderPath) => {
   if (!senderIsMain(event)) return { ok: false, error: 'unauthorized' };
-  if (process.platform !== 'win32') return { ok: false, error: 'unsupported' };
+  if (!IS_WIN) return { ok: false, error: 'unsupported' };
   if (!validText(folderPath, 500)) return { ok: false, error: 'invalid_folder' };
-
-  if (!fs.existsSync(folderPath)) {
-    return { ok: false, error: 'folder_not_found' };
-  }
+  if (!fs.existsSync(folderPath)) return { ok: false, error: 'folder_not_found' };
 
   const escaped = folderPath.replace(/'/g, "''");
-  const script = `Add-MpPreference -ExclusionPath '${escaped}'`;
-
-  const result = await runElevatedPowerShell(script);
+  const result = await runElevatedPowerShell(`Add-MpPreference -ExclusionPath '${escaped}'`);
   if (!result.ok) return result;
-
-  // Only write the marker AFTER the exclusion was actually added.
-  const markerWritten = writeExclusionMarker(folderPath);
-  return { ok: true, marker: markerWritten };
+  return { ok: true, marker: writeExclusionMarker(folderPath) };
 });
 
 ipcMain.handle('nightlight:remove-windows-exclusion', async (event, folderPath) => {
   if (!senderIsMain(event)) return { ok: false, error: 'unauthorized' };
-  if (process.platform !== 'win32') return { ok: false, error: 'unsupported' };
+  if (!IS_WIN) return { ok: false, error: 'unsupported' };
   if (!validText(folderPath, 500)) return { ok: false, error: 'invalid_folder' };
-
   const escaped = folderPath.replace(/'/g, "''");
-  // SilentlyContinue so we don't error if the path isn't in Defender's list
-  const script = `Remove-MpPreference -ExclusionPath '${escaped}' -ErrorAction SilentlyContinue`;
-
-  const result = await runElevatedPowerShell(script);
+  const result = await runElevatedPowerShell(`Remove-MpPreference -ExclusionPath '${escaped}' -ErrorAction SilentlyContinue`);
   if (!result.ok) return result;
-
   removeExclusionMarker(folderPath);
   return { ok: true };
 });
 
-// ============================================================
-// Steam login / zip handling / file helpers
-// ============================================================
+ipcMain.handle('nightlight:settings-get', (event) => senderIsMain(event) ? loadSettings() : {});
+ipcMain.handle('nightlight:settings-set', (event, settings) => {
+  if (!senderIsMain(event)) return false;
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return false;
+  return saveSettings(settings);
+});
+
+// ---------- Steam login / zip ----------
 const { checkAccount } = require('./steamChecker.js');
 
 ipcMain.handle('nightlight:try-steam-login', async (event, username, password) => {
   if (!senderIsMain(event)) return { status: 'error', message: 'Unauthorized' };
-  if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) {
-    return { status: 'error', message: 'Invalid credentials' };
-  }
+  if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) return { status: 'error', message: 'Invalid credentials' };
   try {
     const result = await checkAccount(username, password);
     return { status: result.status, message: result.message || '' };
@@ -892,28 +800,46 @@ ipcMain.handle('nightlight:try-steam-login', async (event, username, password) =
   }
 });
 
+async function killSteam() {
+  await new Promise((resolve) => {
+    if (IS_WIN) execFile('taskkill', ['/F', '/IM', 'steam.exe'], { windowsHide: true, timeout: 10000 }, () => resolve());
+    else execFile('pkill', ['-f', 'steam'], { timeout: 10000 }, () => resolve());
+  });
+  await new Promise((r) => setTimeout(r, 2000));
+}
+
 ipcMain.handle('nightlight:steam-login-account', async (event, username, password) => {
   if (!senderIsMain(event)) return { ok: false, error: 'Unauthorized' };
-  if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) {
-    return { ok: false, error: 'Invalid credentials' };
+  if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) return { ok: false, error: 'Invalid credentials' };
+
+  await killSteam();
+
+  if (IS_WIN) {
+    const steamPath = await findSteamPath();
+    if (!steamPath) return { ok: false, error: 'Could not locate Steam installation.' };
+    try { startDetached(path.join(steamPath, 'steam.exe'), ['-login', username, password], steamPath); return { ok: true }; }
+    catch (err) { return { ok: false, error: err.message }; }
   }
-  if (process.platform === 'win32') {
-    await new Promise((resolve) => {
-      execFile('taskkill', ['/F', '/IM', 'steam.exe'], { windowsHide: true, timeout: 10000 }, () => resolve());
-    });
-    await new Promise(r => setTimeout(r, 2000));
+
+  if (IS_MAC) {
+    try {
+      await new Promise((resolve, reject) => {
+        execFile('open', ['-a', 'Steam', '--args', '-login', username, password], { timeout: 30000 }, (err) => err ? reject(err) : resolve());
+      });
+      return { ok: true };
+    } catch (err) { return { ok: false, error: err.message }; }
   }
-  const steamPath = await findSteamPath();
-  if (!steamPath) {
-    return { ok: false, error: 'Could not locate Steam installation.' };
-  }
-  const steamExe = path.join(steamPath, 'steam.exe');
+
   try {
-    startDetached(steamExe, ['-login', username, password], steamPath);
+    const steamPath = await findSteamPath();
+    const localBinary = steamPath && path.join(steamPath, 'steam');
+    if (localBinary && fs.existsSync(localBinary)) {
+      startDetached(localBinary, ['-login', username, password], steamPath);
+      return { ok: true };
+    }
+    startDetached('steam', ['-login', username, password], os.homedir());
     return { ok: true };
-  } catch (err) {
-    return { ok: false, error: err.message };
-  }
+  } catch (err) { return { ok: false, error: err.message }; }
 });
 
 async function writeFileWithRetry(destPath, data, retries = 3) {
@@ -921,8 +847,8 @@ async function writeFileWithRetry(destPath, data, retries = 3) {
     try {
       fs.mkdirSync(path.dirname(destPath), { recursive: true });
       if (fs.existsSync(destPath)) {
-        try { fs.chmodSync(destPath, 0o666); } catch (e) {}
-        try { fs.unlinkSync(destPath); } catch (e) {}
+        try { fs.chmodSync(destPath, 0o666); } catch {}
+        try { fs.unlinkSync(destPath); } catch {}
       }
       fs.writeFileSync(destPath, data, { flag: 'w' });
       return;
@@ -938,16 +864,107 @@ ipcMain.handle('nightlight:file-exists', (event, filePath) => {
   try { return fs.existsSync(filePath); } catch { return false; }
 });
 
+ipcMain.handle('nightlight:delete-file', (event, filePath) => {
+  if (!senderIsMain(event) || typeof filePath !== 'string' || !filePath || filePath.length > 500) return false;
+  try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); return true; } catch { return false; }
+});
+
+ipcMain.handle('nightlight:uninstall-mod', (event, gamePath, modId) => {
+  if (!senderIsMain(event)) return { ok: false, error: 'Unauthorized' };
+  if (!validText(gamePath, 500) || !/^\d+$/.test(String(modId || ''))) return { ok: false, error: 'Invalid input' };
+
+  const markerPath = path.join(gamePath, `.nl_mod_${modId}.json`);
+  if (!fs.existsSync(markerPath)) return { ok: true, deleted: 0, restored: 0, remaining: 0 };
+
+  let manifest;
+  try { manifest = JSON.parse(fs.readFileSync(markerPath, 'utf8')); }
+  catch { return { ok: false, error: 'Manifest is corrupted' }; }
+
+  const installPathResolved = manifest.installPath ? path.resolve(manifest.installPath) : null;
+
+  let deleted = 0, restored = 0;
+  for (const f of manifest.files || []) {
+    try {
+      const backup = f + '.backup';
+      if (fs.existsSync(backup)) {
+        if (fs.existsSync(f)) fs.unlinkSync(f);
+        fs.renameSync(backup, f);
+        restored++;
+      } else if (fs.existsSync(f)) {
+        fs.unlinkSync(f);
+        deleted++;
+      }
+    } catch {}
+  }
+
+  const isStrictlyBelowInstallPath = (dir) => {
+    if (!installPathResolved) return false;
+    const resolved = path.resolve(dir);
+    if (resolved === installPathResolved) return false;
+    const rel = path.relative(installPathResolved, resolved);
+    return !(rel === '' || rel.startsWith('..') || path.isAbsolute(rel));
+  };
+
+  const dirs = [...(manifest.dirs || [])].filter(isStrictlyBelowInstallPath).sort((a, b) => b.length - a.length);
+  for (const d of dirs) {
+    try { if (fs.existsSync(d) && fs.statSync(d).isDirectory() && fs.readdirSync(d).length === 0) fs.rmdirSync(d); } catch {}
+  }
+
+  if (installPathResolved && fs.existsSync(installPathResolved)) {
+    try {
+      const legacyBypass = path.join(installPathResolved, 'nl.bypass');
+      if (fs.existsSync(legacyBypass)) fs.unlinkSync(legacyBypass);
+    } catch {}
+  }
+
+  try { fs.unlinkSync(markerPath); } catch {}
+
+  let remaining = 0;
+  if (installPathResolved && fs.existsSync(installPathResolved)) {
+    try { remaining = fs.readdirSync(installPathResolved).length; } catch {}
+  }
+
+  return {
+    ok: true, deleted, restored, remaining,
+    name: manifest.name || '',
+    installPath: manifest.installPath || '',
+    installPathPreserved: !!installPathResolved && fs.existsSync(installPathResolved),
+  };
+});
+
+ipcMain.handle('nightlight:read-file', (event, filePath) => {
+  if (!senderIsMain(event) || typeof filePath !== 'string' || filePath.length === 0 || filePath.length > 500) return '';
+  try { return fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : ''; } catch { return ''; }
+});
+
+const REQUEST_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+  'Accept': '*/*',
+  'Accept-Language': 'en-US,en;q=0.9',
+  'Cache-Control': 'no-cache',
+  'Pragma': 'no-cache',
+};
+
+function detectArchiveKind(buf) {
+  if (!buf || buf.length < 8) return 'unknown';
+  const hex = buf.slice(0, 8).toString('hex').toUpperCase();
+  if (hex.startsWith('504B0304') || hex.startsWith('504B0506') || hex.startsWith('504B0708')) return 'zip';
+  if (hex.startsWith('526172211A0700') || hex.startsWith('526172211A070100')) return 'rar';
+  if (hex.startsWith('377ABCAF271C')) return '7z';
+  if (hex.startsWith('4D5A')) return 'exe';
+  if (hex.startsWith('3C21444F43') || hex.startsWith('3C68746D6C') || hex.startsWith('3C3F786D6C') || hex.startsWith('7B') || hex.startsWith('5B')) return 'text';
+  return 'unknown';
+}
+
 async function handleZipDownloadAndExtract(event, url, folder, password, progressId) {
   if (!senderIsMain(event)) return { ok: false, error: 'Unauthorized' };
   if (!validText(folder, 500)) return { ok: false, error: 'Invalid folder' };
 
   if (!password) {
     try {
-      const urlObj = new URL(url);
-      const basename = path.basename(urlObj.pathname);
+      const basename = path.basename(new URL(url).pathname);
       if (basename.toLowerCase().endsWith('.zip')) password = basename.slice(0, -4);
-    } catch { }
+    } catch {}
   }
 
   const sendProgress = (percent, downloaded, total) => {
@@ -956,12 +973,14 @@ async function handleZipDownloadAndExtract(event, url, folder, password, progres
     }
   };
 
+  const temp = require('temp').track();
+  const tempFile = temp.path({ suffix: '.zip' });
+  let unlinked = false;
+  const cleanup = () => { if (!unlinked) { try { fs.unlinkSync(tempFile); } catch {} unlinked = true; } };
+
   try {
     const fsExtra = require('fs-extra');
     const StreamZip = require('node-stream-zip');
-    const temp = require('temp').track();
-
-    const tempFile = temp.path({ suffix: '.zip' });
     const fileStream = fs.createWriteStream(tempFile);
 
     const response = await new Promise((resolve, reject) => {
@@ -969,16 +988,18 @@ async function handleZipDownloadAndExtract(event, url, folder, password, progres
       let redirectCount = 0;
       const handleResponse = (resp) => {
         if (resp.statusCode >= 300 && resp.statusCode < 400 && resp.headers.location) {
-          if (redirectCount >= 5) return reject(new Error('Too many redirects'));
+          if (redirectCount >= 6) return reject(new Error('Too many redirects'));
           redirectCount++;
           const redirectUrl = new URL(resp.headers.location, url).toString();
-          proto.get(redirectUrl, handleResponse).on('error', reject);
+          proto.get(redirectUrl, { headers: { ...REQUEST_HEADERS, 'Referer': new URL(url).origin + '/' } }, handleResponse).on('error', reject);
           return;
         }
+        if (resp.statusCode === 403) return reject(new Error('Server returned 403 (blocked). This site may block automated downloads.'));
+        if (resp.statusCode === 404) return reject(new Error('File not found (404). The download URL may be outdated.'));
         if (resp.statusCode !== 200) return reject(new Error(`Download failed with status ${resp.statusCode}`));
         resolve(resp);
       };
-      proto.get(url, handleResponse).on('error', reject);
+      proto.get(url, { headers: { ...REQUEST_HEADERS, 'Referer': new URL(url).origin + '/' } }, handleResponse).on('error', reject);
     });
 
     const totalSize = parseInt(response.headers['content-length'] || '0', 10);
@@ -987,12 +1008,8 @@ async function handleZipDownloadAndExtract(event, url, folder, password, progres
     response.on('data', (chunk) => {
       downloadedSize += chunk.length;
       fileStream.write(chunk);
-      if (totalSize > 0) {
-        const percent = Math.min(100, Math.round((downloadedSize / totalSize) * 100));
-        sendProgress(percent, downloadedSize, totalSize);
-      } else {
-        sendProgress(-1, downloadedSize, 0);
-      }
+      if (totalSize > 0) sendProgress(Math.min(100, Math.round((downloadedSize / totalSize) * 100)), downloadedSize, totalSize);
+      else sendProgress(-1, downloadedSize, 0);
     });
 
     await new Promise((resolve, reject) => {
@@ -1005,32 +1022,76 @@ async function handleZipDownloadAndExtract(event, url, folder, password, progres
     fileStream.close();
     sendProgress(100, totalSize || downloadedSize, totalSize || downloadedSize);
 
+    let head = Buffer.alloc(0);
+    try {
+      const fd = fs.openSync(tempFile, 'r');
+      const buf = Buffer.alloc(16);
+      fs.readSync(fd, buf, 0, 16, 0);
+      fs.closeSync(fd);
+      head = buf;
+    } catch {}
+
+    const kind = detectArchiveKind(head);
+    if (kind === 'text') throw new Error('Server returned an HTML page instead of a file. The link may be blocked or expired.');
+    if (kind === 'rar') throw new Error('This is a .rar archive — only .zip is supported right now. Ask the admin to re-host as .zip.');
+    if (kind === '7z') throw new Error('This is a .7z archive — only .zip is supported right now.');
+    if (kind === 'exe') throw new Error('This is a .exe installer — automated extraction is not supported.');
+    if (kind !== 'zip') {
+      const headerHex = head.slice(0, 8).toString('hex').toUpperCase();
+      throw new Error(`Downloaded file is not a ZIP archive (detected: ${kind}, header: ${headerHex}). The link may be blocked, expired, or protected.`);
+    }
+
     let zip, entries;
     try {
       zip = new StreamZip.async({ file: tempFile, password: password || undefined });
       entries = await zip.entries();
     } catch (err) {
       if (password) {
-        await zip?.close();
+        try { await zip?.close(); } catch {}
         zip = new StreamZip.async({ file: tempFile });
         entries = await zip.entries();
       } else throw err;
     }
 
-    await fsExtra.ensureDir(folder);
-    let extractedCount = 0, errorCount = 0, lastError = null;
+    const entryList = Object.values(entries).filter(e => !e.isDirectory);
+    if (!entryList.length) { await zip.close(); throw new Error('Archive is empty.'); }
 
-    for (const entry of Object.values(entries)) {
-      if (entry.isDirectory) continue;
+    await fsExtra.ensureDir(folder);
+
+    const createdDirs = [];
+    const ensureDirTracked = (dir) => {
+      if (!dir) return;
+      const resolved = path.resolve(dir);
+      const root = path.resolve(folder);
+      const rel = path.relative(root, resolved);
+      if (rel.startsWith('..') || path.isAbsolute(rel)) return;
+      try {
+        if (fs.existsSync(resolved)) return;
+        const parent = path.dirname(resolved);
+        if (parent && parent !== resolved && parent !== root) ensureDirTracked(parent);
+        fs.mkdirSync(resolved);
+        createdDirs.push(resolved);
+      } catch {}
+    };
+
+    for (const entry of entryList) ensureDirTracked(path.dirname(path.join(folder, entry.name)));
+
+    const extractedFiles = [];
+    let errorCount = 0, lastError = null;
+
+    for (const entry of entryList) {
       const destPath = path.join(folder, entry.name);
       try {
         const data = await zip.entryData(entry);
         if (fs.existsSync(destPath)) {
-          try { fs.renameSync(destPath, destPath + '.backup'); }
-          catch (e) { try { fs.copyFileSync(destPath, destPath + '.backup'); } catch(err) {} }
+          const backupPath = destPath + '.backup';
+          if (!fs.existsSync(backupPath)) {
+            try { fs.renameSync(destPath, backupPath); }
+            catch { try { fs.copyFileSync(destPath, backupPath); } catch {} }
+          }
         }
         await writeFileWithRetry(destPath, data);
-        extractedCount++;
+        extractedFiles.push(destPath);
       } catch (error) {
         errorCount++;
         lastError = error;
@@ -1039,63 +1100,204 @@ async function handleZipDownloadAndExtract(event, url, folder, password, progres
     }
 
     await zip.close();
-    await fsExtra.unlink(tempFile);
 
-    if (errorCount > 0 && extractedCount === 0) {
-      return { ok: false, error: `All files failed to extract. Last error: ${lastError?.message}` };
-    }
-
-    try { await fsExtra.writeFile(path.join(folder, 'nl.bypass'), ''); }
-    catch (e) { console.error('Could not write marker file:', e.message); }
+    if (errorCount > 0 && extractedFiles.length === 0) throw new Error(`All files failed to extract. Last error: ${lastError?.message}`);
+    cleanup();
 
     return {
-      ok: true,
-      warning: errorCount > 0 ? `${errorCount} file(s) could not be extracted (${lastError?.message})` : undefined
+      ok: true, files: extractedFiles, dirs: createdDirs, count: extractedFiles.length,
+      warning: errorCount > 0 ? `${errorCount} file(s) could not be extracted (${lastError?.message})` : undefined,
     };
   } catch (e) {
+    cleanup();
     return { ok: false, error: e.message };
   }
 }
 
-ipcMain.handle('nightlight:download-extract-zip', (event, url, folder, password) => {
-  return handleZipDownloadAndExtract(event, url, folder, password, null);
-});
+ipcMain.handle('nightlight:download-extract-zip', (event, url, folder, password) => handleZipDownloadAndExtract(event, url, folder, password, null));
+ipcMain.handle('nightlight:download-extract-zip-progress', (event, url, folder, password, progressId) => handleZipDownloadAndExtract(event, url, folder, password, progressId));
 
-ipcMain.handle('nightlight:download-extract-zip-progress', (event, url, folder, password, progressId) => {
-  return handleZipDownloadAndExtract(event, url, folder, password, progressId);
-});
+const STEAM_TOOL_DLL_CANDIDATES = ['OpenSteamTool.dll', 'BetterSteamTool.dll', 'BetterSteamTools.dll'];
+const STEAM_TOOL_VERSION_FILE = 'st_version.txt';
 
 ipcMain.handle('nightlight:check-steam-tool', (event, steamPath) => {
-  if (!senderIsMain(event) || typeof steamPath !== 'string') return { installed: false, version: 'Unknown' };
+  const supported = process.platform === 'win32';
+  const fallback = { installed: false, version: 'Unknown', platform: process.platform, supported };
+  if (!senderIsMain(event) || typeof steamPath !== 'string') return fallback;
   try {
-    const dllPath = path.join(steamPath, 'OpenSteamTool.dll');
-    const verPath = path.join(steamPath, 'st_version.txt');
-    const installed = fs.existsSync(dllPath);
+    let installed = false;
+    for (const dll of STEAM_TOOL_DLL_CANDIDATES) {
+      if (fs.existsSync(path.join(steamPath, dll))) { installed = true; break; }
+    }
     let version = 'Unknown';
+    const verPath = path.join(steamPath, STEAM_TOOL_VERSION_FILE);
     if (fs.existsSync(verPath)) version = fs.readFileSync(verPath, 'utf8').trim();
-    return { installed, version };
-  } catch(e) { return { installed: false, version: 'Unknown' }; }
+    return { installed, version, platform: process.platform, supported };
+  } catch { return fallback; }
+});
+
+ipcMain.handle('nightlight:delete-steam-tool', async (event, steamPath) => {
+  if (!senderIsMain(event) || typeof steamPath !== 'string') return false;
+  try {
+    for (const dll of STEAM_TOOL_DLL_CANDIDATES) {
+      const p = path.join(steamPath, dll);
+      if (fs.existsSync(p)) fs.unlinkSync(p);
+    }
+    const verPath = path.join(steamPath, STEAM_TOOL_VERSION_FILE);
+    if (fs.existsSync(verPath)) fs.unlinkSync(verPath);
+    return true;
+  } catch { return false; }
+});
+
+// ---------- Lua & manifest injection ----------
+ipcMain.handle('nightlight:check-lua-status', async (event, appId, steamPath) => {
+  if (!senderIsMain(event) || !steamPath) return { installed: false };
+  const luaFile = path.join(steamPath, 'config', 'stplug-in', `${appId}.lua`);
+  const markerPath = getLuaMarkerPath(appId);
+  return { installed: fs.existsSync(luaFile) || fs.existsSync(markerPath) };
+});
+
+ipcMain.handle('nightlight:install-lua', async (event, appId, url, steamPath) => {
+  if (!senderIsMain(event)) return { ok: false, error: 'Unauthorized' };
+  if (!steamPath) return { ok: false, error: 'Steam path not found' };
+
+  const luaDir = path.join(steamPath, 'config', 'stplug-in');
+  const depotDir = path.join(steamPath, 'depotcache');
+  try {
+    fs.mkdirSync(luaDir, { recursive: true });
+    fs.mkdirSync(depotDir, { recursive: true });
+    fs.mkdirSync(LUA_MARKERS_DIR, { recursive: true });
+  } catch { return { ok: false, error: 'Cannot create directories' }; }
+
+  const temp = require('temp').track();
+  const tempFile = temp.path({ suffix: '.tmp' });
+  const tempDir = temp.mkdirSync('nl-lua-');
+  let unlinked = false;
+  const cleanup = () => {
+    if (!unlinked) {
+      try { fs.unlinkSync(tempFile); } catch {}
+      try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch {}
+      unlinked = true;
+    }
+  };
+
+  try {
+    const fileStream = fs.createWriteStream(tempFile);
+    const response = await new Promise((resolve, reject) => {
+      const proto = url.startsWith('https') ? require('https') : require('http');
+      const req = proto.get(url, { headers: { 'User-Agent': 'Nightlight/1.0' } }, (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          const redirectUrl = new URL(res.headers.location, url).toString();
+          const rProto = redirectUrl.startsWith('https') ? require('https') : require('http');
+          rProto.get(redirectUrl, (r) => { if (r.statusCode !== 200) reject(new Error('HTTP ' + r.statusCode)); else resolve(r); }).on('error', reject);
+          return;
+        }
+        if (res.statusCode !== 200) reject(new Error('HTTP ' + res.statusCode));
+        else resolve(res);
+      });
+      req.on('error', reject);
+    });
+
+    await new Promise((resolve, reject) => {
+      response.pipe(fileStream);
+      fileStream.on('finish', resolve);
+      fileStream.on('error', reject);
+    });
+
+    let isZip = false;
+    try {
+      const fd = fs.openSync(tempFile, 'r');
+      const buf = Buffer.alloc(4);
+      fs.readSync(fd, buf, 0, 4, 0);
+      fs.closeSync(fd);
+      if (buf.toString('hex').toUpperCase() === '504B0304') isZip = true;
+    } catch {}
+    if (url.toLowerCase().endsWith('.zip')) isZip = true;
+
+    const installedFiles = [];
+
+    if (isZip) {
+      const StreamZip = require('node-stream-zip');
+      const zip = new StreamZip.async({ file: tempFile });
+      await zip.extract(null, tempDir);
+      await zip.close();
+
+      const walk = (dir) => {
+        for (const file of fs.readdirSync(dir)) {
+          const fullPath = path.join(dir, file);
+          if (fs.statSync(fullPath).isDirectory()) walk(fullPath);
+          else if (file.endsWith('.lua')) {
+            const dest = path.join(luaDir, file);
+            fs.copyFileSync(fullPath, dest);
+            installedFiles.push(dest);
+          } else if (file.endsWith('.manifest')) {
+            const dest = path.join(depotDir, file);
+            fs.copyFileSync(fullPath, dest);
+            installedFiles.push(dest);
+          }
+        }
+      };
+      walk(tempDir);
+    } else {
+      const dest = path.join(luaDir, `${appId}.lua`);
+      fs.copyFileSync(tempFile, dest);
+      installedFiles.push(dest);
+    }
+
+    if (installedFiles.length === 0) throw new Error('No valid .lua or .manifest files found in the download.');
+
+    fs.writeFileSync(getLuaMarkerPath(appId), JSON.stringify({ files: installedFiles, installedAt: Date.now() }), 'utf8');
+    cleanup();
+    return { ok: true, files: installedFiles.length };
+  } catch (e) {
+    cleanup();
+    return { ok: false, error: e.message };
+  }
+});
+
+ipcMain.handle('nightlight:remove-lua', async (event, appId, steamPath) => {
+  if (!senderIsMain(event) || !steamPath) return { ok: false, error: 'Invalid request' };
+
+  const luaDir = path.join(steamPath, 'config', 'stplug-in');
+  const markerPath = getLuaMarkerPath(appId);
+  const filesToDelete = new Set();
+  filesToDelete.add(path.join(luaDir, `${appId}.lua`));
+
+  if (fs.existsSync(markerPath)) {
+    try {
+      const data = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
+      if (data.files && Array.isArray(data.files)) data.files.forEach(f => filesToDelete.add(f));
+    } catch {}
+  }
+
+  let deletedCount = 0;
+  for (const file of filesToDelete) {
+    if (fs.existsSync(file)) {
+      try { fs.unlinkSync(file); deletedCount++; } catch {}
+    }
+  }
+
+  if (fs.existsSync(markerPath)) {
+    try { fs.unlinkSync(markerPath); } catch {}
+  }
+  return { ok: true, deleted: deletedCount };
 });
 
 ipcMain.handle('nightlight:write-file', async (event, destPath, content) => {
   if (!senderIsMain(event) || typeof destPath !== 'string') return false;
-  try { await writeFileWithRetry(destPath, content); return true; }
-  catch (e) { return false; }
+  try { await writeFileWithRetry(destPath, content); return true; } catch { return false; }
 });
 
 ipcMain.handle('nightlight:write-lua', async (event, steamPath, appId, content) => {
   if (!senderIsMain(event) || typeof steamPath !== 'string') return false;
   try {
-    const luaDir = path.join(steamPath, 'config', 'lua');
-    const target = path.join(luaDir, `${appId}.lua`);
-    await writeFileWithRetry(target, content);
+    await writeFileWithRetry(path.join(steamPath, 'config', 'lua', `${appId}.lua`), content);
     return true;
-  } catch (e) { return false; }
+  } catch { return false; }
 });
 
-// ============================================================
-// IN-APP KEY WINDOW
-// ============================================================
+const LINKVERTISE_URL = 'https://link-target.net/501526/jRTpfox7LAt7';
+
 ipcMain.handle('nightlight:open-key-window', async (event) => {
   if (!senderIsMain(event)) return false;
   try {
@@ -1108,20 +1310,16 @@ ipcMain.handle('nightlight:open-key-window', async (event) => {
     const keySession = session.fromPartition('persist:nightlight-key');
 
     keyWindow = new BrowserWindow({
-      width: 960,
-      height: 880,
-      minWidth: 720,
-      minHeight: 620,
+      width: 960, height: 880, minWidth: 720, minHeight: 620,
       parent: mainWindow || undefined,
       backgroundColor: '#0b061a',
       autoHideMenuBar: true,
-      title: 'Get Access Key — Nightlight',
+      title: 'Activate Access — Nightlight',
       icon: path.join(__dirname, 'assets', 'icon.png'),
       webPreferences: {
-        preload: path.join(__dirname, 'preload-key.js'),
         contextIsolation: true,
         nodeIntegration: false,
-        sandbox: false,
+        sandbox: true,
         devTools: !app.isPackaged,
         spellcheck: false,
         session: keySession,
@@ -1130,29 +1328,79 @@ ipcMain.handle('nightlight:open-key-window', async (event) => {
       },
     });
 
+    keyWindow.on('closed', () => { keyWindow = null; });
+
+    // Catch the final ?hash=... URL before the page even renders, close keyWindow, and pass hash to mainWindow
+    let hashClaimed = false;
+    const tryInterceptHash = (rawUrl) => {
+      if (hashClaimed || !rawUrl) return false;
+      try {
+        const parsed = new URL(rawUrl);
+        const hash = parsed.searchParams.get('hash');
+        if (parsed.origin === APP_ORIGIN && hash && hash.trim()) {
+          hashClaimed = true;
+          const cleanHash = hash.trim();
+          try { keySession.webRequest.onBeforeRequest(null); } catch {}
+          setImmediate(() => {
+            if (keyWindow && !keyWindow.isDestroyed()) keyWindow.close();
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              if (mainWindow.isMinimized()) mainWindow.restore();
+              mainWindow.focus();
+              mainWindow.webContents.send('nightlight:lv-hash', cleanHash);
+            }
+          });
+          return true;
+        }
+      } catch {}
+      return false;
+    };
+
+    // Intercept at the network layer BEFORE the browser hits /key/ or lv-callback
+    keySession.webRequest.onBeforeRequest({ urls: [`${APP_ORIGIN}/*`] }, (details, callback) => {
+      if (tryInterceptHash(details.url)) {
+        return callback({ cancel: true });
+      }
+      callback({});
+    });
+
+    keyWindow.on('closed', () => {
+      try { keySession.webRequest.onBeforeRequest(null); } catch {}
+      keyWindow = null;
+    });
+
+    keyWindow.webContents.on('will-navigate', (e, url) => {
+      if (tryInterceptHash(url)) e.preventDefault();
+    });
+
+    keyWindow.webContents.on('will-redirect', (e, url) => {
+      if (tryInterceptHash(url)) e.preventDefault();
+    });
+
+    keyWindow.webContents.on('did-navigate', (_e, url) => {
+      tryInterceptHash(url);
+    });
+
     keyWindow.webContents.setWindowOpenHandler(({ url }) => {
+      if (tryInterceptHash(url)) return { action: 'deny' };
+      try {
+        const host = new URL(url).hostname;
+        const isLv =
+          host === 'linkvertise.com' ||
+          host.endsWith('.linkvertise.com') ||
+          /^link-(target|center|hub|to)\.net$/i.test(host) ||
+          /^(direct|file)-link\.net$/i.test(host);
+
+        if (isAllowedAppUrl(url) || isLv) {
+          keyWindow.loadURL(url).catch(() => {});
+          return { action: 'deny' };
+        }
+      } catch {}
       if (isAllowedExternalUrl(url)) shell.openExternal(url).catch(() => {});
       return { action: 'deny' };
     });
 
-    keyWindow.on('closed', () => { keyWindow = null; });
-
-    const machineGuid = await getMachineGuid();
-    const url = `https://nl.onajlikezz.xyz/key/?in_app=1&machine=${encodeURIComponent(machineGuid || '')}&_=${Date.now()}`;
-
-    keyWindow.loadURL(url).catch((err) => {
-      console.error('Key window failed to load:', err);
-      if (keyWindow && !keyWindow.isDestroyed()) {
-        keyWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(`
-          <html><body style="background:#0b061a;color:#e9d5ff;font-family:system-ui;padding:40px;text-align:center">
-            <h2>Could not open the key page</h2>
-            <p style="color:#a5a0c0">${String(err && err.message || err).replace(/</g,'&lt;')}</p>
-            <p style="color:#a5a0c0">Open it in your browser instead:<br>
-              <a style="color:#c084fc" href="https://nl.onajlikezz.xyz/key/">https://nl.onajlikezz.xyz/key/</a>
-            </p>
-          </body></html>
-        `)}`);
-      }
+    keyWindow.loadURL(LINKVERTISE_URL).catch((err) => {
+      console.error('Linkvertise window failed to load:', err);
     });
 
     return true;
@@ -1162,18 +1410,18 @@ ipcMain.handle('nightlight:open-key-window', async (event) => {
   }
 });
 
-ipcMain.on('nightlight:key-window-return', (event, key) => {
+ipcMain.on('nightlight:key-window-return', (event, payload) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   if (win && win === keyWindow && !win.isDestroyed()) win.close();
 
-  if (
-    typeof key === 'string' &&
-    key.length > 0 &&
-    key.length < 200 &&
-    mainWindow &&
-    !mainWindow.isDestroyed()
-  ) {
-    mainWindow.webContents.send('nightlight:key-received', key);
+  const token = typeof payload === 'object' && payload ? String(payload.token || '') : '';
+  if (token) saveToken(token);
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('nightlight:activation-received', {
+      token,
+      expiresAt: payload && payload.expires_at ? Number(payload.expires_at) : 0,
+    });
   }
 });
 

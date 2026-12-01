@@ -22,8 +22,23 @@ contextBridge.exposeInMainWorld('nightlight', Object.freeze({
   openSteam() {
     return ipcRenderer.invoke('nightlight:steam-open');
   },
+  deleteSteamTool(steamPath) {
+    return ipcRenderer.invoke('nightlight:delete-steam-tool', text(steamPath, 500));
+  },
+  installLua(appId, url, steamPath) {
+    return ipcRenderer.invoke('nightlight:install-lua', text(String(appId ?? ''), 20), text(url, 2048), text(steamPath, 500));
+  },
+  removeLua(appId, steamPath) {
+    return ipcRenderer.invoke('nightlight:remove-lua', text(String(appId ?? ''), 20), text(steamPath, 500));
+  },
   openWindowsSecurityExclusions() {
     return ipcRenderer.invoke('nightlight:windows-security-exclusions');
+  },
+  checkLuaStatus(appId, steamPath) {
+    return ipcRenderer.invoke('nightlight:check-lua-status', text(String(appId ?? ''), 20), text(steamPath, 500));
+  },
+  installLua(appId, url, steamPath) {
+    return ipcRenderer.invoke('nightlight:install-lua', text(String(appId ?? ''), 20), text(url, 2048), text(steamPath, 500));
   },
   onWindowState(callback) {
     if (typeof callback !== 'function') return () => {};
@@ -42,6 +57,8 @@ contextBridge.exposeInMainWorld('nightlight', Object.freeze({
   setSteamPath(path) {
     return ipcRenderer.invoke('nightlight:steam-path-set', text(path, 500));
   },
+  getSettings: () => ipcRenderer.invoke('nightlight:settings-get'),
+  setSettings: (settings) => ipcRenderer.invoke('nightlight:settings-set', settings),
   detectGame(appId, executable) {
     return ipcRenderer.invoke(
       'nightlight:detect-game',
@@ -91,6 +108,15 @@ contextBridge.exposeInMainWorld('nightlight', Object.freeze({
         String(password).trim()
     );
   },
+  readFile(filePath) {
+    return ipcRenderer.invoke('nightlight:read-file', text(filePath, 500));
+  },
+  deleteFile(filePath) {
+    return ipcRenderer.invoke('nightlight:delete-file', text(filePath, 500));
+  },
+  uninstallMod(gamePath, modId) {
+    return ipcRenderer.invoke('nightlight:uninstall-mod', text(gamePath, 500), text(String(modId ?? ''), 20));
+  },
   fileExists(filePath) {
     return ipcRenderer.invoke('nightlight:file-exists', text(filePath, 500));
   },
@@ -133,21 +159,38 @@ contextBridge.exposeInMainWorld('nightlight', Object.freeze({
   },
   openFolder: (path) => ipcRenderer.invoke('open-folder', path),
 
-  // ---- Windows Defender exclusions (UAC prompt + nl.winexc marker) ----
+  // ---- Windows Defender exclusions ----
   addWindowsExclusion:    (folderPath) => ipcRenderer.invoke('nightlight:add-windows-exclusion',    text(folderPath, 500)),
   removeWindowsExclusion: (folderPath) => ipcRenderer.invoke('nightlight:remove-windows-exclusion', text(folderPath, 500)),
   getWindowsExclusionStatus: (folderPath) => ipcRenderer.invoke('nightlight:get-windows-exclusion-status', text(folderPath, 500)),
 
-  // ---- In-app key window ----
+  // --- New Hardware & NL ID Auth System ---
+  getHardwareInfo:      (forceRefresh) => ipcRenderer.invoke('nightlight:hardware-info', forceRefresh),
+  regenerateNlId:       ()             => ipcRenderer.invoke('nightlight:regenerate-nl-id'),
+  getHardwareHash:      (forceRefresh) => ipcRenderer.invoke('nightlight:hardware-hash', forceRefresh),
+  setAuthToken:         (token)        => ipcRenderer.invoke('nightlight:set-auth-token', token),
+  getAuthToken:         ()             => ipcRenderer.invoke('nightlight:get-auth-token'),
+  clearAuthToken:       ()             => ipcRenderer.invoke('nightlight:clear-auth-token'),
+  setNlId:              (nlId)         => ipcRenderer.invoke('nightlight:set-nl-id', text(String(nlId ?? ''), 20)),
+
+  // ---- In-app Linkvertise activation window ----
   openKeyWindow() {
     return ipcRenderer.invoke('nightlight:open-key-window');
   },
-  onKeyReceived(callback) {
+  onActivationReceived(callback) {
     if (typeof callback !== 'function') return () => {};
-    const listener = (_event, key) => {
-      try { callback(typeof key === 'string' ? key : ''); } catch (e) {}
+    const listener = (_event, data) => {
+      try { callback(data || {}); } catch (e) {}
     };
-    ipcRenderer.on('nightlight:key-received', listener);
-    return () => ipcRenderer.removeListener('nightlight:key-received', listener);
+    ipcRenderer.on('nightlight:activation-received', listener);
+    return () => ipcRenderer.removeListener('nightlight:activation-received', listener);
+  },
+  onLvHash(callback) {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, hash) => {
+      try { callback(typeof hash === 'string' ? hash : ''); } catch (e) {}
+    };
+    ipcRenderer.on('nightlight:lv-hash', listener);
+    return () => ipcRenderer.removeListener('nightlight:lv-hash', listener);
   },
 }));
