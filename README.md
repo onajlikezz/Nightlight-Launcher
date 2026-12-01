@@ -1,54 +1,47 @@
-# 🌌 Nightlight Launcher
+# Nightlight Launcher
 
 <p align="center">
-  <strong>Lightweight Electron app to manage your Steam library. Switch accounts, apply bypasses, and launch games.</strong>
+  <strong>A lightweight Electron app to manage your Steam library, switch accounts, and launch games with custom configurations.</strong>
 </p>
 
 <p align="center">
-  <img src="SCRS/NLGLV5.2.7.png" width="700">
-</p>
-
-<p align="center">
-  <img alt="GitHub downloads" src="https://img.shields.io/github/downloads/onajlikezz/Nightlight-Game-Launcher/total?logo=GitHub&style=flat-square">
-  <img alt="YouTube Subscribers" src="https://img.shields.io/youtube/channel/subscribers/UCPGq5aI894K7cr0xvu0vJZQ?logo=YouTube&logoColor=red&style=flat-square">
-  <img alt="Discord" src="https://img.shields.io/discord/1496614237022458040?logo=discord&style=flat-square">
+  <img src="SCRS/NLGLV5.2.7.png" width="750" alt="Nightlight Launcher Screenshot">
 </p>
 
 ---
 
-## ✨ What’s inside V5.2.7
+## ✨ Features
 
-- **Game Library & Accounts** – Browse your available games, instantly log in, and launch Steam seamlessly.
-- **Bypass Manager** – View all supported titles, set custom game paths, and inject/verify bypasses with progress feedback.
-- **Clean, modern UI** – Fast, animated, and easy to use. No unnecessary overhead.
+*   **Steam Account Manager**: Quickly switch between Steam accounts. The launcher securely handles closing and restarting Steam with the selected credentials.
+*   **Unified Game Library**: Automatically detects games from all your Steam libraries. You can also manually set game paths for undetected or non-Steam games.
+*   **Custom Launch Options**: Launch games directly with custom arguments or through the standard Steam protocol. Supports `.exe`, `.bat`, and `.cmd` files.
+*   **Bypass & Patch Manager**: Download, extract, and apply game modifications directly from the launcher with real-time progress tracking.
+*   **Integrated Defender Exclusions**: Add game folders to Windows Defender exclusions with a single click (requires UAC confirmation) to prevent false positives from patches.
+*   **Connection Fallback**: If the launcher can't connect to its services, a built-in offline page provides detailed troubleshooting steps for common DNS and firewall issues.
 
 ---
 
 ## 🚀 Getting Started
 
-1. **Download** the latest release from [Releases](https://github.com/onajlikezz/Nightlight-Game-Launcher/releases).
-2. **Enter your access key** – required to unlock the launcher.
-3. **Use the sidebar** to navigate between Home, Accounts, and Bypass.
+1.  **Download**: Grab the latest release from the [Releases](https://github.com/onajlikezz/Nightlight-Launcher/releases) page.
+2.  **Get Access Key**: On first launch, you will be prompted to get an access key. Use the in-app window to obtain your key and activate the launcher.
+3.  **Configure**: The launcher will attempt to auto-detect your Steam installation. If needed, you can manually set the path in the settings.
+4.  **Launch**: Browse your games, log in to an account, apply a bypass, and launch your game.
 
-> 📺 **V5 tutorial** – coming soon.
+---
+
+## 🛠️ How It Works
+
+The application is built with Electron and functions as a client for the Nightlight web service. Key functionalities are handled in the main process and securely exposed to the web-based UI.
+
+*   **Steam Integration**: The launcher locates the Steam installation via registry keys and common paths. It can read `libraryfolders.vdf` to find all game libraries and uses the `steam-user` library to validate account credentials without storing them.
+*   **Game Management**: Game locations are detected using Steam's `appmanifest_*.acf` files and by scanning library folders. User-defined paths are stored locally in the app's user data directory.
+*   **Elevated Actions**: For tasks requiring administrator privileges, such as modifying Windows Defender exclusions, the app spawns an elevated PowerShell process to request UAC permission, ensuring a secure and transparent user experience.
+*   **Patching**: The launcher downloads `.zip` archives from a given URL, extracts their contents into the specified game directory, and can handle password-protected archives.
 
 ---
 
 ## 💬 Community & Support
 
-- **Discord:** [Join the server](https://discord.gg/yXeWQ6arcq)
-- **Telegram:** `@onjlkz`
-
-If you’d like to support development, stay tuned – more options coming soon.
-
----
-
-<p align="center">
-  <img src="https://media3.giphy.com/media/ln7z2eWriiQAllfVcn/200w.webp" width="60">
-  <img src="https://i.giphy.com/media/LMt9638dO8dftAjtco/200.webp" width="60">
-  <img src="https://i.giphy.com/media/eNAsjO55tPbgaor7ma/200w.webp" width="60">
-  <img src="https://i.giphy.com/media/VgGthkhUvGgOit7Y9i/200.webp" width="60">
-  <img src="https://media3.giphy.com/media/kdFc8fubgS31b8DsVu/giphy.webp" width="60">
-  <img src="https://i.giphy.com/media/KzJkzjggfGN5Py6nkT/200.webp" width="60">
-  <img src="https://i.giphy.com/media/IdyAQJVN2kVPNUrojM/200.webp" width="60">
-</p>
+*   **Discord:** [Join the server for support and announcements](https://discord.gg/yXeWQ6arcq)
+*   **Telegram:** `@onjlkz`
