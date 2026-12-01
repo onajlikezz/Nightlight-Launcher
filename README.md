@@ -44,4 +44,4 @@ The application is built with Electron and functions as a client for the Nightli
 ## 💬 Community & Support
 
 *   **Discord:** [Join the server for support and announcements](https://discord.gg/yXeWQ6arcq)
-*   **Telegram:** `@onjlkz`
+*   **Telegram:** `@kernellock`
