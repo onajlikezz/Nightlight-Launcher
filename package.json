@@ -1,6 +1,6 @@
 {
   "name": "nightlight-launcher",
-  "version": "5.3.1",
+  "version": "5.3.2",
   "description": "Nightlight Launcher – Play for free",
   "homepage": "https://nl.onajlikezz.xyz",
   "main": "main.js",
@@ -16,6 +16,12 @@
   "build": {
     "appId": "com.nightlight.launcher",
     "productName": "Nightlight Launcher",
+    "protocols": [
+      {
+        "name": "Nightlight Launcher",
+        "schemes": ["nightlight"]
+      }
+    ],
     "directories": {
       "output": "dist"
     },

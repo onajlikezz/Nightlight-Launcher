@@ -9,7 +9,7 @@ const { execFile, spawn } = require('child_process');
 const { computeHardwareHash, getHardwareProfile, regenerateNlId, setNlId } = require('./hardware-id.js');
 const { saveToken, loadToken, clearToken } = require('./auth-token.js');
 
-const APP_URL = 'https://nl.onajlikezz.xyz/app/v531/index.php';
+const APP_URL = 'https://nl.onajlikezz.xyz/app/v532/index.php';
 const APP_ORIGIN = getAppOrigin(APP_URL);
 const OFFLINE_FILE = path.join(__dirname, 'offline.html');
 let mainWindow = null;
@@ -277,11 +277,6 @@ function retryConnection() {
   return true;
 }
 
-// ---------- DEPRECATED: legacy machine GUID lookup ----------
-// No longer used by the auth flow. Kept for back-compat with any renderer
-// code that still calls `nightlight:machine-guid`. New code uses computeHardwareHash().
-
-
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1280, height: 820, minWidth: 980, minHeight: 640,
@@ -542,16 +537,82 @@ async function launchGame(options) {
   return { ok: false, code: 'INVALID_TARGET', error: resolved.error || 'No launch file configured.' };
 }
 
-app.setAsDefaultProtocolClient('nightlight');
+// ---------- Protocol & Single Instance ----------
+let pendingProtocolUrl = null;
+
+function dispatchProtocolUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string' || !/^nightlight:\/\//i.test(rawUrl)) return;
+
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isLoading()) {
+    pendingProtocolUrl = rawUrl;
+    return;
+  }
+
+  pendingProtocolUrl = null;
+
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+
+  let hash = '';
+  let token = '';
+  let expiresAt = 0;
+
+  try {
+    const normalized = rawUrl.replace(/^nightlight:\/\/\?/i, 'nightlight://activate?');
+    const parsed = new URL(normalized);
+    hash = (parsed.searchParams.get('hash') || '').trim();
+    token = (parsed.searchParams.get('token') || '').trim();
+    expiresAt = Number(parsed.searchParams.get('expires_at') || 0);
+  } catch {
+    const m = rawUrl.match(/[?&]hash=([^&#]+)/i);
+    if (m) hash = decodeURIComponent(m[1]).trim();
+  }
+
+  if (hash) {
+    if (keyWindow && !keyWindow.isDestroyed()) {
+      try { keyWindow.close(); } catch {}
+    }
+    mainWindow.webContents.send('nightlight:lv-hash', hash);
+    return;
+  }
+
+  if (token) {
+    saveToken(token);
+    if (keyWindow && !keyWindow.isDestroyed()) {
+      try { keyWindow.close(); } catch {}
+    }
+    mainWindow.webContents.send('nightlight:activation-received', { token, expiresAt });
+  }
+}
+
+// macOS: register open-url before ready so cold-start deep links are not missed
+app.on('open-url', (event, url) => {
+  event.preventDefault();
+  dispatchProtocolUrl(url);
+});
+
+// Capture cold-start protocol URL on Windows/Linux
+const startupProtoUrl = process.argv.find((arg) => typeof arg === 'string' && /^nightlight:\/\//i.test(arg));
+if (startupProtoUrl) pendingProtocolUrl = startupProtoUrl;
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
-    if (!mainWindow) return;
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
+  // Register nightlight:// protocol (passes project directory when running via `npm start`)
+  const registered = process.defaultApp
+    ? app.setAsDefaultProtocolClient('nightlight', process.execPath, [path.resolve(__dirname)])
+    : app.setAsDefaultProtocolClient('nightlight');
+  console.log('[Nightlight] Protocol nightlight:// registered:', registered, 'appDir:', path.resolve(__dirname));
+
+  app.on('second-instance', (_event, commandLine) => {
+    const protoUrl = commandLine.find((arg) => typeof arg === 'string' && /^nightlight:\/\//i.test(arg));
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+    if (protoUrl) dispatchProtocolUrl(protoUrl);
   });
 
   app.whenReady().then(() => {
@@ -560,6 +621,13 @@ if (!app.requestSingleInstanceLock()) {
     const window = createWindow();
     window.on('maximize', sendWindowState);
     window.on('unmaximize', sendWindowState);
+    window.webContents.on('did-finish-load', () => {
+      if (pendingProtocolUrl) {
+        const queued = pendingProtocolUrl;
+        pendingProtocolUrl = null;
+        setTimeout(() => dispatchProtocolUrl(queued), 300);
+      }
+    });
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });
@@ -1317,6 +1385,7 @@ ipcMain.handle('nightlight:open-key-window', async (event) => {
       title: 'Activate Access — Nightlight',
       icon: path.join(__dirname, 'assets', 'icon.png'),
       webPreferences: {
+        preload: path.join(__dirname, 'preload-key.js'),
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
@@ -1328,16 +1397,16 @@ ipcMain.handle('nightlight:open-key-window', async (event) => {
       },
     });
 
-    keyWindow.on('closed', () => { keyWindow = null; });
+    // Catch the final ?hash=... URL before the page renders, close keyWindow, and pass hash to mainWindow
+    const appHost = new URL(APP_URL).hostname;
 
-    // Catch the final ?hash=... URL before the page even renders, close keyWindow, and pass hash to mainWindow
     let hashClaimed = false;
     const tryInterceptHash = (rawUrl) => {
       if (hashClaimed || !rawUrl) return false;
       try {
         const parsed = new URL(rawUrl);
         const hash = parsed.searchParams.get('hash');
-        if (parsed.origin === APP_ORIGIN && hash && hash.trim()) {
+        if (parsed.hostname === appHost && hash && hash.trim()) {
           hashClaimed = true;
           const cleanHash = hash.trim();
           try { keySession.webRequest.onBeforeRequest(null); } catch {}
@@ -1355,13 +1424,15 @@ ipcMain.handle('nightlight:open-key-window', async (event) => {
       return false;
     };
 
-    // Intercept at the network layer BEFORE the browser hits /key/ or lv-callback
-    keySession.webRequest.onBeforeRequest({ urls: [`${APP_ORIGIN}/*`] }, (details, callback) => {
-      if (tryInterceptHash(details.url)) {
-        return callback({ cancel: true });
+    keySession.webRequest.onBeforeRequest(
+      { urls: [`https://${appHost}/*`, `http://${appHost}/*`] },
+      (details, callback) => {
+        if (tryInterceptHash(details.url)) {
+          return callback({ cancel: true });
+        }
+        callback({});
       }
-      callback({});
-    });
+    );
 
     keyWindow.on('closed', () => {
       try { keySession.webRequest.onBeforeRequest(null); } catch {}

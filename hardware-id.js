@@ -185,4 +185,4 @@ async function computeHardwareHash(app, forceRefresh = false) {
   return profile.nl_id;
 }
 
-module.exports = { computeHardwareHash, getHardwareProfile, regenerateNlId };
+module.exports = { computeHardwareHash, getHardwareProfile, regenerateNlId, setNlId };
